@@ -29,12 +29,12 @@ codex exec --model MODEL --cd DIR --sandbox read-only \
 pi -p --provider PROVIDER --model MODEL --thinking LEVEL \
   'Bounded task and output path'
 
-agy -p --model MODEL --effort LEVEL --mode auto --sandbox \
+agy --model MODEL --effort LEVEL --mode auto --sandbox \
   --output-format json --print-timeout 15m \
-  'Bounded task, output path, and acceptance criteria'
+  -p 'Bounded task, output path, and acceptance criteria'
 ```
 
-For `agy -p`, add `--add-dir DIR` for extra workspaces, `--json-schema` for structured output, `--disable-slash-commands` when the prompt contains untrusted text, and `--input-format stream-json --output-format stream-json` (or `agy acp`) for multi-turn programmatic driving. Keep `--sandbox` unless the user explicitly chose `--dangerously-skip-permissions`. Resume persisted `agy` runs with `-r ID` or `-c`.
+For `agy`, `-p` (`--print`) and `-i` (`--prompt-interactive`) take the prompt as their flag value—attach the prompt directly to `-p`/`-i` rather than putting other flags between `-p` and the prompt. Run `agy models` for exact model IDs (some already encode effort, e.g. `gemini-4-hydrogen-low`). Add `--add-dir DIR` for extra workspaces, `--json-schema` for structured output, `--disable-slash-commands` when the prompt contains untrusted text, and `--input-format stream-json --output-format stream-json` (or `agy acp`) for multi-turn programmatic driving. Keep `--sandbox` unless the user explicitly chose `--dangerously-skip-permissions`. Resume persisted `agy` runs with `-r ID` or `-c`.
 
 Do not add `--ephemeral` or `--no-session` unless non-persistence is required. Use the async-monitor skill when the worker must outlive the initiating tool call:
 
