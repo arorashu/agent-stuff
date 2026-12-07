@@ -9,8 +9,8 @@ Skills, Pi extensions, and command-line tools for coding agents.
 | Skill | Purpose | Requirements |
 |---|---|---|
 | [article-html](skills/article-html/SKILL.md) | Save a public article as a self-contained HTML file. | Network access; `wl-paste` for clipboard input on Wayland. |
-| [async-monitor](skills/async-monitor/SKILL.md) | Run background work and receive completion notices. | The Pi `async-monitor` extension or `codex-monitor`. |
-| [launch-agents](skills/launch-agents/SKILL.md) | Start and manage Codex or Pi agents. | The selected agent CLI; tmux for interactive sessions. |
+| [async-monitor](skills/async-monitor/SKILL.md) | Run background work and receive completion notices. | Pi `async-monitor`, `codex-monitor`, or native `agy` background tasks (optionally with Rex). |
+| [launch-agents](skills/launch-agents/SKILL.md) | Start and manage Codex, Pi, or `agy` agents. | The selected agent CLI; Rex or tmux for interactive sessions. |
 
 ### Pi extensions
 

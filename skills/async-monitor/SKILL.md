@@ -1,13 +1,15 @@
 ---
 name: async-monitor
-description: Registers asynchronous polling or durable commands and relies on automatic session delivery without agent polling. Use with Pi async_monitor or the personal codex-monitor CLI.
+description: Registers asynchronous polling or durable commands and relies on automatic session delivery without agent polling. Use with Pi async_monitor, the personal codex-monitor CLI, or native Antigravity (agy) background tasks (optionally backed by Rex panes).
 ---
 
 # Async Monitor
 
 Use only the monitor surface available in the current environment. The Pi path
 requires an extension that provides `async_monitor`; the Codex path requires a
-separately installed `codex-monitor` command.
+separately installed `codex-monitor` command; the `agy` path uses native
+background tasks and `schedule` (optionally backed by Rex when work must
+outlive the `agy` session).
 
 ## Choose the native path
 
@@ -35,6 +37,24 @@ separately installed `codex-monitor` command.
 ~/.local/bin/codex-monitor start --title ci --thread-id "$CODEX_THREAD_ID" -- ./check-ci.sh
 ~/.local/bin/codex-monitor run --title tests --thread-id "$CODEX_THREAD_ID" -- bash -lc 'npm test'
 ```
+
+**Antigravity (`agy` native tools)**
+- `run` (worker-owned command): call `run_command` with `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds`. The system wakes the agent automatically when the command exits; inspect or stop with `manage_task` (`list`, `status`, `send_input`, `kill`).
+- `dispatch` (background agent): use `invoke_subagent` (tiers + optional `share`/`branch` workspace), `run_workflow` (fan-out/pipelines), or background `run_command` wrapping `agy -p ...` (exact model, `--effort`, or `--json-schema`).
+- `start` (`0/10/20` polling):
+  - For shell/API checks (sub-minute intervals, zero LLM turns while waiting): run a single bounded watcher command via background `run_command(WaitMsBeforeAsync: 500)` that loops externally on exit `10` with fixed interval, per-check timeout, and overall timeout, exiting only on `0` (success), `20` (failure), or timeout.
+  - For checks requiring agent tools/reasoning or ≥ 1 min cadence (or `IsDaemon: true`): use `schedule` (`CronExpression` + `MaxIterations`, or one-shot `DurationSeconds` + `TimerCondition`), and cancel via `manage_task(Action="kill")` once terminal.
+- `run_command` tasks are tied to the `agy` session lifetime, and `ConversationService` (`$ANTIGRAVITY_LS_ADDRESS`) supports `CreateConversation` / `GetConversation` rather than live turn injection into an open TUI. Back long-lived work with **Rex** when it must survive `agy` restarts or run on a remote host.
+
+**Rex (durable panes & reactive wait — pairs with `agy`, Codex, or Pi)**
+- Start durable work in a Rex pane (locally or on `-S HOST`) with `--keep-open --focus=false` so the Rex server owns the process lifetime independently of the agent:
+  ```bash
+  created=$(rex run -c "$DIR" --label Tests --keep-open --focus=false --json -- npm test) || exit
+  job_block=$(printf '%s' "$created" | jq -er '.block_ids[0]') || exit
+  ```
+- In `agy`, wait reactively by running `rex wait "$job_block" --json` (or atomically `rex run --keep-open --focus=false --json --wait -- ...`) inside a background `run_command(WaitMsBeforeAsync: 500)`. Always keep `--keep-open` when calling `rex wait` separately: a block that closes before `wait` attaches exits `1`. With `--for DURATION`, inspect the `--json` payload or `rex block call -b "$job_block" process` to distinguish timeout from child exit.
+- For structured `0/10/20` checks on a Rex block without scraping scrollback, read `rex block call -b "$job_block" process` (running → `10`; exited with `last_exit == 0` and expected artifact → `0`; non-zero `last_exit` → `20`). For event-driven observation, stream `rex events -s "$REX_BLOCK" --json`.
+- Reaching the Rex server from inside a sandboxed agent may require narrowly scoped unsandboxed execution for the `rex` command itself; do not wrap unrelated build/test commands in the same unsandboxed call.
 
 ## Design reliable checks
 
