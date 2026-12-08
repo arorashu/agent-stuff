@@ -7,9 +7,10 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 const ENDPOINT = "https://chatgpt.com/backend-api/codex/responses";
-const MODEL = process.env.OPENAI_SEARCH_MODEL || "gpt-5.5";
+const MODEL = process.env.OPENAI_SEARCH_MODEL || "gpt-6.2-sol";
 const TIMEOUT_MS = 90_000;
 const MAX_QUERY = 1000;
+const MAX_ERROR_BYTES = 8_192;
 const MAX_STREAM_BYTES = 3_000_000;
 const MAX_FRAME = 500_000;
 const MAX_SOURCES = 30;
@@ -181,14 +182,39 @@ function getAccountId(token: string): string {
 	throw new Error("Codex OAuth token has no ChatGPT account ID");
 }
 
+async function readHttpError(response: Response): Promise<Record<string, unknown> | undefined> {
+	const reader = response.body?.getReader();
+	if (!reader) return;
+	try {
+		const bytes = new Uint8Array(MAX_ERROR_BYTES);
+		let offset = 0;
+		while (true) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			if (offset + value.byteLength > bytes.length) return;
+			bytes.set(value, offset);
+			offset += value.byteLength;
+		}
+		const data = JSON.parse(new TextDecoder().decode(bytes.subarray(0, offset)));
+		const error = data?.error ?? data?.detail ?? data;
+		if (typeof error === "string") return { message: error };
+		if (error && typeof error === "object" && !Array.isArray(error)) return error;
+	} catch { /* Non-JSON or interrupted response: keep the HTTP status. */ }
+	finally {
+		try { await reader.cancel(); } catch { /* best effort */ }
+		reader.releaseLock();
+	}
+}
+
 export async function searchCodex(query: string, token: string, model: string, signal?: AbortSignal,
 	onSearch?: () => void, request: typeof fetch = fetch): Promise<SearchResult> {
 	if (signal?.aborted) throw new Error("Search cancelled or timed out");
 	const timeout = AbortSignal.timeout(TIMEOUT_MS);
 	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+	const accountId = getAccountId(token);
 	const response = await request(ENDPOINT, {
 		method: "POST", signal: combined,
-		headers: { Authorization: `Bearer ${token}`, "chatgpt-account-id": getAccountId(token), originator: "pi",
+		headers: { Authorization: `Bearer ${token}`, "chatgpt-account-id": accountId, originator: "pi",
 			"Content-Type": "application/json", Accept: "text/event-stream" },
 		body: JSON.stringify({ model, store: false, stream: true,
 			instructions: "Search the web and answer the user's query succinctly. Cite URLs from your search results; never invent sources.",
@@ -196,8 +222,23 @@ export async function searchCodex(query: string, token: string, model: string, s
 			include: ["web_search_call.action.sources"] }),
 	});
 	if (!response.ok) {
-		try { await response.body?.cancel(); } catch { /* best effort */ }
-		throw new Error(`Codex search HTTP ${response.status}`);
+		const error = await readHttpError(response);
+		if (combined.aborted) throw new Error("Search cancelled or timed out");
+		const secrets = [token, accountId, query].filter(Boolean);
+		const metadata = [`model: ${safeText(model).replace(/\s+/g, " ").slice(0, 80)}`];
+		for (const key of ["type", "code", "param"] as const) {
+			const value = error?.[key];
+			if (typeof value === "string" && /^[\w.\[\]-]{1,80}$/.test(value) && !secrets.some(secret => value.includes(secret))) {
+				metadata.push(`${key}: ${value}`);
+			}
+		}
+		let message = "";
+		if (process.env.OPENAI_SEARCH_DEBUG === "1" && typeof error?.message === "string") {
+			message = error.message;
+			for (const secret of secrets) message = message.replaceAll(secret, "[redacted]");
+			message = safeText(message).replace(/\s+/g, " ").trim().slice(0, 240);
+		}
+		throw new Error(`Codex search HTTP ${response.status} (${metadata.join(", ")})${message ? `: ${message}` : ""}`);
 	}
 	if (!response.body) throw new Error("Codex search returned no response stream");
 	return readSearchStream(response.body, combined, onSearch);

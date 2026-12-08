@@ -105,8 +105,43 @@ test("OAuth request uses Codex backend, hosted search required, no transcript or
   assert.equal(requestBody.store, false);
   assert.equal(requestBody.tool_choice, "required");
   assert.deepEqual(requestBody.tools, [{ type: "web_search" }]);
+  assert.equal(requestBody.reasoning, undefined);
   assert.equal(requestBody.input[0].content, "What changed?");
   assert.ok(!JSON.stringify(requestBody).includes(token()));
+});
+
+test("HTTP errors report structured diagnostics; provider messages are opt-in and redacted", async () => {
+  const query = "Private test query";
+  const error = { error: { type: "invalid_request_error", code: "model_not_found", param: "model",
+    message: `Unsupported model. ${query} ${token()} acct-1 \x1b[2J` } };
+  const mockFetch: typeof fetch = async () => Response.json(error, { status: 400 });
+  const request = () => searchCodex(query, token(), "gpt-5.5", undefined, undefined, mockFetch);
+  const summary = "Codex search HTTP 400 (model: gpt-5.5, type: invalid_request_error, code: model_not_found, param: model)";
+  const oldDebug = process.env.OPENAI_SEARCH_DEBUG;
+  try {
+    delete process.env.OPENAI_SEARCH_DEBUG;
+    await assert.rejects(request(), { message: summary });
+    process.env.OPENAI_SEARCH_DEBUG = "1";
+    await assert.rejects(request(), { message: `${summary}: Unsupported model. [redacted] [redacted] [redacted]` });
+  } finally {
+    if (oldDebug === undefined) delete process.env.OPENAI_SEARCH_DEBUG;
+    else process.env.OPENAI_SEARCH_DEBUG = oldDebug;
+  }
+});
+
+test("unstructured and oversized HTTP errors fall back to status and model", async () => {
+  const badPage: typeof fetch = async () => new Response("<html>private data</html>", { status: 502 });
+  await assert.rejects(searchCodex("Test query", token(), "gpt-5.6-sol", undefined, undefined, badPage),
+    { message: "Codex search HTTP 502 (model: gpt-5.6-sol)" });
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(new TextEncoder().encode("x".repeat(9000))); },
+    cancel() { cancelled = true; },
+  });
+  const oversized: typeof fetch = async () => new Response(body, { status: 400 });
+  await assert.rejects(searchCodex("Test query", token(), "gpt-5.6-sol", undefined, undefined, oversized),
+    { message: "Codex search HTTP 400 (model: gpt-5.6-sol)" });
+  assert.equal(cancelled, true);
 });
 
 test("registered tool executes with a local main model and reports usage", async () => {
@@ -117,7 +152,11 @@ test("registered tool executes with a local main model and reports usage", async
   const oldLog = process.env.OPENAI_SEARCH_TOOL_LOG_FILE;
   const dir = mkdtempSync(join(tmpdir(), "pi-openai-websearch-execute-"));
   process.env.OPENAI_SEARCH_TOOL_LOG_FILE = join(dir, "search.jsonl");
-  globalThis.fetch = (async () => new Response(sse([search, message, terminal]), { status: 200 })) as typeof fetch;
+  globalThis.fetch = async (_input, init) => {
+    const { model } = JSON.parse(init?.body as string);
+    assert.equal(model, process.env.OPENAI_SEARCH_MODEL || "gpt-6.2-sol");
+    return new Response(sse([search, message, { ...terminal, response: { ...terminal.response, model } }]), { status: 200 });
+  };
   try {
     const ctx = { model: { provider: "local-lab", id: "qwen3.8-27b-nvfp4a16" }, modelRegistry: { getApiKeyForProvider: async (provider: string) => { assert.equal(provider, "openai-codex"); return token(); } } };
     const result = await tool.execute("call-1", { query: "What changed?" }, undefined, undefined, ctx);
