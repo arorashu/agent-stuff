@@ -280,9 +280,15 @@ async function resolveSocket(flagsOrPath = null) {
   const explicit = typeof flagsOrPath === "string"
     ? flagsOrPath
     : flagString(flagsOrPath ?? new Map(), "socket", null);
-  const envSocket = process.env.CODEX_APP_SERVER_SOCKET;
-  if (explicit || envSocket) {
-    const socket = resolve(explicit || envSocket);
+  let selected = explicit || process.env.CODEX_APP_SERVER_SOCKET;
+  if (!selected && process.env.HOME && resolve(CODEX_HOME) === resolve(HOME, ".codex")) {
+    const link = join(HOME, ".local", "share", "codex-desktop-link");
+    // Match the interactive launcher even while Desktop is restarting. Falling
+    // through to the standalone daemon could deliver a turn to the wrong server.
+    if (await pathExists(join(link, "bin", "codex"))) selected = join(link, "server.sock");
+  }
+  if (selected) {
+    const socket = resolve(selected);
     const probe = await probeSocket(socket);
     if (!probe.ok) throw new CliError(`app-server socket is not reachable: ${socket}\n${probe.error}`);
     return socket;

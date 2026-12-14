@@ -30,8 +30,9 @@ outlive the `agy` session).
 - `start --title NAME -- <check...>` uses the same `0/10/20` check semantics.
 - `run --title NAME -- <work...>` asks the monitor daemon to own durable work.
 - Agent self-registration may need unsandboxed/escalated execution to reach monitor state and the shared app-server socket. Request narrowly scoped approval; do not evade sandbox policy.
-- The target Codex TUI must use the shared app server for live delivery.
-- A suitable sandboxed alias is `alias codexr='codex --remote unix:// -c check_for_update_on_startup=false'`. Add `--yolo` only when the user has explicitly chosen an unsandboxed Codex session. When Pi or Codex launches or resumes another Codex TUI, use the shared-app-server alias rather than plain `codex`.
+- Launch the receiving TUI with `codex` or `codex resume THREAD_ID`. On Desktop link hosts, omit `--remote` so the launcher can select the shared server.
+- Run `codex-monitor doctor` to check the socket and daemon. For the default Codex home, the monitor discovers the installed Desktop link automatically. Otherwise it searches `$CODEX_HOME/app-server-control`. Use `--socket PATH` or `CODEX_APP_SERVER_SOCKET` only to override discovery. The monitor and receiving chat must use the same server.
+- If the monitor daemon is stopped, run `codex-monitor daemon start` before registering a job.
 
 ```bash
 ~/.local/bin/codex-monitor start --title ci --thread-id "$CODEX_THREAD_ID" -- ./check-ci.sh

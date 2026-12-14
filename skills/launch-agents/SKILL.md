@@ -11,7 +11,7 @@ description: Choose, launch, message, monitor, and clean up delegated Codex, Pi,
 |---|---|
 | Managed collaboration, shared files, automatic answer delivery | Codex `spawn_agent`, or `agy` `invoke_subagent` / `run_workflow` |
 | Exact model, effort, or structured headless bounded work | `codex exec`, `pi -p`, or `agy -p` |
-| Human-visible, interactive session | Rex (when `$REX_BLOCK` is set or requested) or tmux with `codexr`, `pi`, or `agy` |
+| Human-visible, interactive session | Rex (when `$REX_BLOCK` is set or requested) or tmux with `codex`, `pi`, or `agy` |
 
 Prefer built-in subagents when their exposed schema provides enough control.
 
@@ -45,6 +45,8 @@ Pi async_monitor start/watch, Codex codex-monitor start, or a background watcher
 
 ## Launch interactive TUI agents
 
+Use `codex` for a new interactive chat and `codex resume THREAD_ID` for an existing one. On hosts with the Desktop link, the launcher selects the shared socket and starts Desktop if needed. An explicit `--remote` bypasses that routing. For a scripted launch with an uncertain PATH, use `"$HOME/.local/share/codex-desktop-link/bin/codex"` if installed.
+
 Auto-select the multiplexer: prefer **Rex** when `$REX_BLOCK` is set (or when targeting a Rex host with `-S HOST`); otherwise use **tmux**. Keep sandboxing enabled unless the user has explicitly chosen an unsandboxed session.
 
 **Rex** (capture `.block_ids[0]`, use `--focus=false` for background launches, and `--interactive` when commands depend on `~/.zshrc` PATH setup; omit `--keep-open` for interactive agent TUIs so the user can restart them):
@@ -55,18 +57,17 @@ created=$(rex window new NAME -c "$DIR" --focus=false --interactive --json -- \
 agent_block=$(printf '%s' "$created" | jq -er '.block_ids[0]') || exit
 
 rex split -b "$REX_BLOCK" --split=right --focus=false -c "$DIR" --interactive --json -- \
-  codex --remote unix:// -c check_for_update_on_startup=false
+  codex -c check_for_update_on_startup=false
 
 rex window new NAME -c "$DIR" --focus=false --interactive --json -- pi --model MODEL
 ```
 
 Use `-S HOST` (or `-S ssh://HOST`) with an explicit `-s "$remote_session"` and `cd` inside the command to run an interactive agent on another Rex host; retrieve files with `rex cp`.
 
-**tmux** (use `codexr` for a Codex TUI the human should see):
+**tmux**
 
 ```bash
-alias codexr='codex --remote unix:// -c check_for_update_on_startup=false'
-tmux new-window -d -t SESSION -n NAME -c DIR 'bash -lic codexr'
+tmux new-window -d -t SESSION -n NAME -c DIR 'codex -c check_for_update_on_startup=false'
 tmux new-window -d -t SESSION -n NAME -c DIR 'pi --model MODEL'
 tmux new-window -d -t SESSION -n NAME -c DIR 'agy --model MODEL --effort LEVEL'
 ```

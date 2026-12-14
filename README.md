@@ -152,15 +152,14 @@ Copy the complete `codex-monitor/` directory if you install that tool manually. 
 
 ## Use Codex monitor
 
-Start the shared app-server and the monitor daemon. Then connect the receiving Codex session:
+Launch the receiving chat with `codex` or `codex resume THREAD_ID`. On machines with the Desktop link, the launcher starts Desktop if needed and the monitor discovers the same socket automatically. In another terminal, run
 
 ```bash
-codex app-server daemon start
+codex-monitor doctor
 codex-monitor daemon start
-codex --remote unix://
 ```
 
-Repeat the daemon start commands after a reboot. A Codex session must connect to the shared server to receive live monitor notices.
+The monitor daemon handles background jobs. Start it again after a reboot. Without the Desktop link, use the [standalone shared-server setup](codex-monitor/README.md#select-the-app-server).
 
 If you have multiple Codex installations, set `CODEX_MONITOR_CODEX_BIN` to the executable that owns the shared server.
 
@@ -169,6 +168,8 @@ If you have multiple Codex installations, set `CODEX_MONITOR_CODEX_BIN` to the e
 See the [Codex monitor guide](codex-monitor/README.md) for commands and delivery limits.
 
 ## Use the optional Codex launcher
+
+This launcher targets the standalone daemon. For Desktop sharing, use plain `codex` as described above.
 
 Install both the launcher and monitor if you need them:
 

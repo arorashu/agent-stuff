@@ -18,18 +18,26 @@ proxy`; the default is `codex` from `PATH`.
 > creating a disposable test thread and turn. Plain `doctor` is the read-only
 > connectivity probe.
 
-Example shared-server startup when a standalone Codex install coexists with a
-different default `codex` on `PATH`:
+## Select the app server
+
+For live delivery, the monitor and receiving TUI must connect to the same app server. Run `codex-monitor doctor` to check the selected socket, then `codex-monitor daemon start` to start the job runner if needed.
+
+Socket selection takes the first applicable option.
+
+1. An explicit `--socket PATH`.
+2. The `CODEX_APP_SERVER_SOCKET` environment variable.
+3. With the default Codex home and the optional `~/.local/share/codex-desktop-link/bin/codex` launcher installed, `~/.local/share/codex-desktop-link/server.sock`. Start the chat with `codex` or `codex resume THREAD_ID`. If Desktop is offline, open it and retry. The monitor reports an unreachable socket instead of switching servers.
+4. Otherwise, the single reachable socket under `$CODEX_HOME/app-server-control`. Specify a path if multiple sockets are live.
+
+Use filesystem paths for socket overrides. Each new job saves the selected path for delivery. Existing jobs retain their original socket.
+
+For a standalone installation without the Desktop link, start the shared daemon and connect the receiving TUI to it.
 
 ```bash
-standalone_codex="$HOME/.local/lib/codex-standalone-bin/codex"
-"$standalone_codex" app-server daemon start
-CODEX_MONITOR_CODEX_BIN="$standalone_codex" codex-monitor daemon start
-"$standalone_codex" --remote unix://
+codex app-server daemon start
+codex-monitor daemon start
+codex --remote unix://
 ```
-
-Repeat the server and monitor daemon start commands after reboot. Only Codex
-clients connected with `--remote unix://` receive live thread delivery.
 
 ## User Stories
 
@@ -94,7 +102,7 @@ This avoids the failure mode where a proxy listener misses `turn/completed` even
 
 ## Constraints
 
-- Requires a reachable app-server socket under `$CODEX_HOME/app-server-control` or `--socket`.
+- Requires a reachable app-server socket. See [socket selection](#select-the-app-server).
 - Uses `codex app-server proxy`; it does not create a new app-server daemon.
 - Works for healthy app-server-visible threads. A thread in `systemError` fails explicitly.
 - Durable `run` jobs are spawned by the monitor daemon, not by the Codex shell tool process.
