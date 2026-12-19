@@ -61,7 +61,7 @@ expect_rc 1 ./install.sh --codex-launcher --backup-existing -y
 rm -- "$AGENT_BIN_DIR/codex"
 ok 'unowned plain codex blocks PATH integration, even with backup option'
 # A fresh noninteractive shell with a controlled rc-equivalent environment.
-path_result=$(PATH="$LOCAL_BIN_DIR:/usr/bin:$AGENT_BIN_DIR:$AGENT_BIN_DIR:" bash --noprofile --norc -ec '
+path_result=$(PATH="$LOCAL_BIN_DIR:/usr/bin:$AGENT_BIN_DIR:$AGENT_BIN_DIR:" "$BASH" --noprofile --norc -ec '
   source "$1"
   first=$PATH
   source "$1"

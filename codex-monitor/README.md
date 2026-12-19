@@ -1,6 +1,6 @@
 # codex-monitor
 
-Background monitor prototype for Codex sessions.
+Run commands and checks in the background and deliver their results to a Codex session.
 
 The monitor uses an existing Codex app-server socket through:
 
@@ -38,6 +38,35 @@ codex app-server daemon start
 codex-monitor daemon start
 codex --remote unix://
 ```
+
+## Scheduling and upgrades
+
+Each registration creates a unique JSON file in the monitor state directory.
+The daemon reads those records once on startup. It watches registrations and
+cancellations and keeps only IDs and deadlines in memory. Checks, worker status
+and delivery retries run when due. Completed jobs stay available through
+`list` and `status`. A terminal result stays scheduled until delivery finishes
+or permanently fails.
+
+The daemon reconciles directory names every 30 seconds by default to recover
+missed events. If the OS refuses a watcher, it checks directory names every
+`--poll-ms` (default 2000 ms). Neither path needs to parse completed history
+again. For manual repairs to existing records, restart the daemon.
+`doctor` shows the running executable, watcher mode and last reported queue
+counts. The heartbeat updates every five seconds.
+
+Use one installation of the full package. On macOS, run
+`node codex-monitor/bin/codex-monitor.mjs install` from the repository root.
+This creates a symbolic link in `~/.local/bin` and refuses to overwrite
+unrelated files. The repository installer also supports
+`./install.sh --codex-monitor` with Bash 5 and GNU coreutils.
+
+Before upgrading, stop any old monitor daemons for this state directory.
+Run `codex-monitor daemon stop`, wait for the process to exit, then run
+`codex-monitor daemon start` and `codex-monitor doctor`. Versions from 0.3.0
+use an atomic ownership claim to prevent concurrent runners in one state
+directory. After a crash, the next start can reclaim a dead owner's lock.
+Previously registered jobs keep their socket and delivery token.
 
 ## User Stories
 
@@ -109,7 +138,9 @@ This avoids the failure mode where a proxy listener misses `turn/completed` even
 
 ## Layout
 
-- `bin/codex-monitor.mjs`: CLI, daemon, monitor state, workers.
+- `bin/codex-monitor.mjs` implements the CLI and the check, worker and delivery transitions.
+- `src/scheduler.mjs` handles filesystem events, deadlines and recovery.
+- `src/daemon-owner.mjs` coordinates daemon startup across processes.
 - `src/app-server-client.mjs`: app-server proxy WebSocket and JSON-RPC client.
 - `src/thread-send.mjs`: sender validation, payload construction, direct-send transport.
 - `src/thread-delivery.mjs`: thread read helpers and delivery readback confirmation.

@@ -461,7 +461,8 @@ for name in "${extensions[@]}"; do
 done
 
 if "$install_codex_monitor"; then
-  for source in bin/codex-monitor.mjs src/app-server-client.mjs src/thread-delivery.mjs; do
+  for source in bin/codex-monitor.mjs src/app-server-client.mjs src/thread-delivery.mjs \
+      src/thread-send.mjs src/check-watchdog.mjs src/scheduler.mjs src/daemon-owner.mjs; do
     if [[ ! -f "$repo_root/codex-monitor/$source" ]]; then
       printf 'Missing Codex monitor package file: %s\n' "$repo_root/codex-monitor/$source" >&2
       exit 1

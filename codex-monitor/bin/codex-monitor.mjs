@@ -2,25 +2,21 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, openSync, closeSync, chmodSync } from "node:fs";
+import { openSync, closeSync, chmodSync, realpathSync, constants as fsConstants } from "node:fs";
 import {
   access,
   chmod,
-  copyFile,
   mkdir,
   readFile,
   readdir,
   rename,
-  rm,
   stat,
   symlink,
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { constants as fsConstants } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { realpathSync } from "node:fs";
 import { RpcError, withClient } from "../src/app-server-client.mjs";
 import { classifyWatchdogResult } from "../src/check-watchdog.mjs";
 import {
@@ -39,7 +35,10 @@ import {
 
 import { prepareThreadSend, sendThreadMessage } from "../src/thread-send.mjs";
 
-const VERSION = "0.2.0";
+import { createScheduler } from "../src/scheduler.mjs";
+import { claimDaemon } from "../src/daemon-owner.mjs";
+
+const VERSION = "0.3.0";
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const HOME = process.env.HOME ?? "/tmp";
 const CODEX_HOME = process.env.CODEX_HOME ?? join(HOME, ".codex");
@@ -424,6 +423,13 @@ async function cmdDoctor(argv) {
     process.stdout.write(`socket ok: ${probe.ok}\n`);
     process.stdout.write(`state: ${STATE_DIR}\n`);
     process.stdout.write(`daemon: ${daemon?.live ? `live pid=${daemon.pid}` : "not running"}\n`);
+    if (daemon?.live) {
+      process.stdout.write(`daemon executable: ${daemon.executable ?? "unknown (older daemon)"}\n`);
+      if (daemon.scheduler) {
+        const { pending, known, degraded } = daemon.scheduler;
+        process.stdout.write(`scheduler: ${pending} pending, ${known} known, ${degraded ? "polling" : "watching"}\n`);
+      }
+    }
     if (result.deep) {
       process.stdout.write(`deep thread: ${result.deep.threadId}\n`);
       process.stdout.write(`deep turn: ${result.deep.turnId}\n`);
@@ -477,20 +483,24 @@ async function deepDoctor(socket, cwd) {
 async function cmdInstall() {
   await mkdir(join(HOME, ".local", "bin"), { recursive: true });
   const target = join(HOME, ".local", "bin", "codex-monitor");
-  await rm(target, { force: true }).catch(() => {});
   try {
     await symlink(SCRIPT_PATH, target);
-  } catch {
-    await copyFile(SCRIPT_PATH, target);
+  } catch (err) {
+    if (err.code !== "EEXIST") throw err;
+    if (realpathSync(target) !== realpathSync(SCRIPT_PATH)) {
+      throw new CliError(`refusing to overwrite ${target}; use install.sh --codex-monitor --backup-existing`);
+    }
   }
-  await chmod(SCRIPT_PATH, 0o755).catch(() => {});
-  await chmod(target, 0o755).catch(() => {});
   process.stdout.write(`installed ${target}\n`);
 }
 
 async function cmdDaemon(argv) {
   const [action = "status", ...rest] = argv;
   const { flags } = parseFlags(rest);
+  const pollMs = flagNumber(flags, "poll-ms", DEFAULT_POLL_MS);
+  if (!Number.isSafeInteger(pollMs) || pollMs < 1 || pollMs > MAX_TIMER_MS) {
+    throw new CliError("--poll-ms must be a positive timer interval");
+  }
   if (action === "run") {
     await ensureStateDirs();
     const existing = await liveDaemon();
@@ -498,8 +508,12 @@ async function cmdDaemon(argv) {
       throw new CliError(`daemon already running pid=${existing.pid}`);
     }
     const socket = await resolveSocket(flags);
-    const pollMs = flagNumber(flags, "poll-ms", DEFAULT_POLL_MS);
-    await runDaemon({ socket, pollMs });
+    const release = await claimDaemon(STATE_DIR, isPidAlive);
+    try {
+      await runDaemon({ socket, pollMs });
+    } finally {
+      await release();
+    }
     return;
   }
   if (action === "start") {
@@ -510,7 +524,6 @@ async function cmdDaemon(argv) {
       return;
     }
     const socket = await resolveSocket(flags);
-    const pollMs = flagNumber(flags, "poll-ms", DEFAULT_POLL_MS);
     const out = openSync(DAEMON_LOG, "a", 0o600);
     const child = spawn(process.execPath, [SCRIPT_PATH, "daemon", "run", "--socket", socket, "--poll-ms", String(pollMs)], {
       detached: true,
@@ -521,8 +534,9 @@ async function cmdDaemon(argv) {
     const deadline = nowMs() + 10000;
     while (nowMs() < deadline) {
       const daemon = await liveDaemon();
-      if (daemon?.live && daemon.pid === child.pid) {
-        process.stdout.write(`daemon started pid=${child.pid}\n`);
+      if (daemon?.live) {
+        const result = daemon.pid === child.pid ? "started" : "already running";
+        process.stdout.write(`daemon ${result} pid=${daemon.pid}\n`);
         return;
       }
       await sleep(250);
@@ -537,79 +551,82 @@ async function cmdDaemon(argv) {
   }
   if (action === "stop") {
     const daemon = await liveDaemon();
-    if (!daemon?.pid || !isPidAlive(daemon.pid)) {
+    if (!daemon?.live) {
       process.stdout.write("daemon not running\n");
       return;
     }
     process.kill(daemon.pid, "SIGTERM");
-    process.stdout.write(`sent SIGTERM to daemon pid=${daemon.pid}\n`);
+    const deadline = nowMs() + 5000;
+    while (isPidAlive(daemon.pid) && nowMs() < deadline) await sleep(100);
+    const state = isPidAlive(daemon.pid) ? "stopping" : "stopped";
+    process.stdout.write(`daemon ${state} pid=${daemon.pid}\n`);
     return;
   }
   throw new CliError(`unknown daemon action: ${action}`);
 }
 
-async function writeHeartbeat(socket, pollMs) {
-  await atomicWriteJson(DAEMON_FILE, {
+async function runDaemon({ socket, pollMs }) {
+  const report = (err) => process.stderr.write(`daemon error: ${err.stack ?? err.message}\n`);
+  const scheduler = createScheduler({
+    monitorsDir: MONITORS_DIR,
+    cancelDir: CANCEL_DIR,
+    pollMs,
+    processMonitor: (id) => processMonitor(id, socket, pollMs),
+    onError: report,
+  });
+  const heartbeat = () => atomicWriteJson(DAEMON_FILE, {
     pid: process.pid,
     socket,
     pollMs,
     heartbeatAt: nowIso(),
+    executable: SCRIPT_PATH,
     version: VERSION,
+    scheduler: scheduler.stats(),
   });
-}
-
-async function runDaemon({ socket, pollMs }) {
-  await ensureStateDirs();
-  let stopping = false;
-  let heartbeatInFlight = false;
-  const beat = async () => {
-    if (heartbeatInFlight) return;
-    heartbeatInFlight = true;
-    try {
-      await writeHeartbeat(socket, pollMs);
-    } catch (err) {
-      process.stderr.write(`heartbeat error: ${err.message}\n`);
-    } finally {
-      heartbeatInFlight = false;
-    }
-  };
-  process.on("SIGTERM", () => {
-    stopping = true;
-  });
-  process.on("SIGINT", () => {
-    stopping = true;
-  });
-  await beat();
-  const heartbeatTimer = setInterval(beat, Math.max(1000, Math.min(pollMs, 5000)));
+  process.on("SIGTERM", scheduler.stop);
+  process.on("SIGINT", scheduler.stop);
+  let writing;
+  await heartbeat();
+  const timer = setInterval(() => {
+    if (!writing) writing = heartbeat().catch(report).finally(() => { writing = null; });
+  }, 5000);
   process.stdout.write(`codex-monitor daemon running pid=${process.pid} socket=${socket}\n`);
   try {
-    while (!stopping) {
-      await daemonTick(socket).catch((err) => {
-        process.stderr.write(`daemon tick error: ${err.stack ?? err.message}\n`);
-      });
-      await sleep(pollMs);
-    }
+    await scheduler.run();
   } finally {
-    clearInterval(heartbeatTimer);
+    clearInterval(timer);
+    await writing;
+    process.off("SIGTERM", scheduler.stop);
+    process.off("SIGINT", scheduler.stop);
   }
   process.stdout.write("codex-monitor daemon stopping\n");
 }
 
-async function daemonTick(defaultSocket) {
-  const monitors = await listMonitors();
-  for (const monitor of monitors) {
-    await consumeCancel(monitor);
+function needsDelivery(monitor) {
+  return DELIVERABLE_MONITOR_STATES.has(monitor.monitor_state) &&
+    monitor.delivery_state !== "delivered" && monitor.delivery_state !== "failed";
+}
+
+// One transition at a time. Reload from durable state on every deadline,
+// including after errors, so accepted delivery tokens survive a restart.
+async function processMonitor(id, socket, pollMs) {
+  const monitor = await readMonitor(id).catch((err) => {
+    if (err.code !== "ENOENT") throw err;
+    return null;
+  });
+  if (!monitor) return null;
+  if (monitor.id !== id) throw new Error(`monitor filename and ID differ: ${id}`);
+  await consumeCancel(monitor);
+  if (!TERMINAL_MONITOR_STATES.has(monitor.monitor_state)) {
+    await maybeRunCheck(monitor);
   }
-  for (const monitor of await listMonitors()) {
-    if (!TERMINAL_MONITOR_STATES.has(monitor.monitor_state)) {
-      await maybeRunCheck(monitor);
-    }
+  if (needsDelivery(monitor)) await maybeDeliver(monitor, socket);
+  if (needsDelivery(monitor)) {
+    const retry = monitor.next_delivery_attempt_at_ms;
+    return retry > nowMs() ? retry : nowMs() + pollMs;
   }
-  for (const monitor of await listMonitors()) {
-    if (DELIVERABLE_MONITOR_STATES.has(monitor.monitor_state) && monitor.delivery_state !== "delivered" && monitor.delivery_state !== "failed") {
-      await maybeDeliver(monitor, defaultSocket);
-    }
-  }
+  if (TERMINAL_MONITOR_STATES.has(monitor.monitor_state)) return null;
+  return Math.min(monitor.next_run_at_ms || nowMs() + pollMs, monitor.expires_at_ms || Infinity);
 }
 
 async function consumeCancel(monitor) {
@@ -636,7 +653,6 @@ async function maybeRunCheck(monitor) {
     return;
   }
   const now = nowMs();
-  if (monitor.next_run_at_ms && now < monitor.next_run_at_ms) return;
   if (monitor.expires_at_ms && now >= monitor.expires_at_ms) {
     monitor.monitor_state = "timeout";
     monitor.delivery_state = "queued";
@@ -647,6 +663,7 @@ async function maybeRunCheck(monitor) {
     await writeMonitor(monitor);
     return;
   }
+  if (now < monitor.next_run_at_ms) return;
   await appendLog(monitor, `\n[codex-monitor] check attempt ${(monitor.attempts ?? 0) + 1} at ${nowIso()}\n`);
   const result = await runCheckCommand(monitor);
   const completedMs = nowMs();
@@ -715,7 +732,8 @@ async function maybeRunCheck(monitor) {
 
 async function maybeRunWorkerMonitor(monitor) {
   const now = nowMs();
-  if (monitor.next_run_at_ms && now < monitor.next_run_at_ms) return;
+  const expired = monitor.expires_at_ms && now >= monitor.expires_at_ms;
+  if (!expired && now < monitor.next_run_at_ms) return;
 
   const scheduleNext = () => {
     monitor.next_run_at_ms = nowMs() + Number(monitor.interval_sec) * 1000;
@@ -723,6 +741,14 @@ async function maybeRunWorkerMonitor(monitor) {
   const worker = await readWorkerState(monitor.id).catch(() => null);
 
   if (!worker) {
+    if (expired) {
+      monitor.monitor_state = "timeout";
+      monitor.delivery_state = "queued";
+      monitor.ended_at = nowIso();
+      monitor.terminal_reason = "run expired before worker startup";
+      await writeMonitor(monitor);
+      return;
+    }
     await appendLog(monitor, `\n[codex-monitor] daemon launching run at ${nowIso()}\n[codex-monitor] work command=${monitor.command_display}\n`);
     const out = openSync(DAEMON_LOG, "a", 0o600);
     const child = spawn(process.execPath, [SCRIPT_PATH, "worker", "run", monitor.id], {
@@ -748,7 +774,7 @@ async function maybeRunWorkerMonitor(monitor) {
   monitor.last_output_tail = await tailFile(monitor.log_path, 4000);
 
   if (worker.state === "running" || worker.state === "starting") {
-    if (monitor.expires_at_ms && now >= monitor.expires_at_ms) {
+    if (expired) {
       await killRunWorker(monitor, "SIGTERM");
       monitor.monitor_state = "timeout";
       monitor.delivery_state = "queued";
@@ -1121,6 +1147,7 @@ async function cmdStart(argv) {
   const intervalSec = flagNumber(flags, "interval", DEFAULT_INTERVAL_SEC);
   const timeoutSec = flagNumber(flags, "timeout", DEFAULT_TIMEOUT_SEC);
   const checkTimeoutSec = flagNumber(flags, "check-timeout", DEFAULT_CHECK_TIMEOUT_SEC);
+  if (intervalSec <= 0) throw new CliError("--interval must be > 0");
   if (timeoutSec <= 0) throw new CliError("--timeout must be > 0");
   if (checkTimeoutSec <= 0) throw new CliError("--check-timeout must be > 0");
   const createdMs = nowMs();
@@ -1175,6 +1202,7 @@ async function cmdRun(argv) {
   const id = makeId("run");
   const intervalSec = flagNumber(flags, "interval", DEFAULT_RUN_INTERVAL_SEC);
   const timeoutSec = flagNumber(flags, "timeout", DEFAULT_TIMEOUT_SEC);
+  if (intervalSec <= 0) throw new CliError("--interval must be > 0");
   if (timeoutSec <= 0) throw new CliError("--timeout must be > 0");
   const createdMs = nowMs();
   const monitor = {
