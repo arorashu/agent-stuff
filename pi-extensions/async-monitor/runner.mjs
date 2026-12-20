@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /** Per-job worker for durable commands and polling checks. */
-import { constants as fsConstants, closeSync, fsyncSync, openSync, writeSync } from "node:fs";
+import { constants as fsConstants, closeSync, existsSync, fsyncSync, openSync, watch, watchFile, writeSync } from "node:fs";
 import { link, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { basename, dirname, join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
+import { isAlive, readIdentity } from "./process-identity.mjs";
 
 const STORE_VERSION = 1;
 const CHECK_PENDING = 10;
@@ -14,6 +15,8 @@ let jobDir = "";
 let metadata;
 let child;
 let stopping = false;
+let runnerIdentity;
+let wakeCheck;
 const debug = (...args) => {
 	if (process.env.PI_ASYNC_MONITOR_RUNNER_DEBUG === "1") {
 		process.stderr.write(`[async-monitor runner ${process.pid}] ${args.join(" ")}\n`);
@@ -70,20 +73,31 @@ async function exclusiveWriteJson(path, value) {
 	}
 }
 
-async function processIdentity(pid) {
+function watchCancellation() {
+	const marker = join(jobDir, "cancel-request.json");
+	const check = () => {
+		if (!stopping && existsSync(marker)) stopChild("SIGTERM");
+	};
+	const fallback = () => {
+		watchFile(marker, { persistent: false, interval: 1000 }, check);
+		check();
+	};
 	try {
-		const raw = await readFile(`/proc/${pid}/stat`, "utf8");
-		const closeParen = raw.lastIndexOf(")");
-		const fields = raw.slice(closeParen + 2).trim().split(/\s+/);
-		return { pid, startTicks: fields[19] };
+		const watcher = watch(jobDir, { persistent: false }, (_, name) => {
+			if (!name || name === "cancel-request.json") check();
+		});
+		watcher.once("error", fallback);
+		// Cover requests written before the watch was installed.
+		check();
 	} catch {
-		return { pid };
+		fallback();
 	}
 }
 
 async function writeRunner(extra = {}) {
 	await atomicWriteJson(join(jobDir, "runner.json"), {
-		...(await processIdentity(process.pid)),
+		...runnerIdentity,
+		cancelViaFile: true,
 		startedAt: metadata.createdAt,
 		...extra,
 	});
@@ -117,14 +131,24 @@ function signalChild(signal) {
 	signalProcess(child.pid, signal);
 }
 
+function escalate(target) {
+	setTimeout(() => {
+		// After the leader exits, descendants can still own the original group.
+		// Never target a new leader that has since acquired the same PID.
+		if (target.exitCode !== null || target.signalCode !== null) {
+			if (process.platform === "win32" || isAlive(target.pid)) return;
+		}
+		signalProcess(target.pid, "SIGKILL");
+	}, 2_000);
+}
+
 function stopChild(signal) {
+	if (stopping) return;
 	debug("signal", signal, `child=${child?.pid ?? "none"}`);
 	stopping = true;
-	const pid = child?.pid;
+	wakeCheck?.();
 	signalChild(signal);
-	if (pid && signal !== "SIGKILL") {
-		setTimeout(() => signalProcess(pid, "SIGKILL"), 2_000);
-	}
+	if (child?.pid) escalate(child);
 }
 
 for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
@@ -133,12 +157,13 @@ for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
 
 function sleepInterruptible(ms) {
 	return new Promise((resolveSleep) => {
-		const deadline = Date.now() + ms;
-		const tick = () => {
-			if (stopping || Date.now() >= deadline) resolveSleep();
-			else setTimeout(tick, Math.min(250, deadline - Date.now()));
-		};
-		tick();
+		const timer = setTimeout(done, ms);
+		function done() {
+			clearTimeout(timer);
+			wakeCheck = undefined;
+			resolveSleep();
+		}
+		wakeCheck = done;
 	});
 }
 
@@ -146,14 +171,12 @@ async function runChild(outputFd, timeoutMs, input = "", attempt = undefined) {
 	let resolveOutcome;
 	let settled = false;
 	let timedOut = false;
-	let killTimer;
 	let timeoutTimer;
 	const outcomePromise = new Promise((resolve) => { resolveOutcome = resolve; });
 	const settle = (outcome) => {
 		if (settled) return;
 		settled = true;
 		if (timeoutTimer) clearTimeout(timeoutTimer);
-		if (killTimer && !timedOut) clearTimeout(killTimer);
 		child = undefined;
 		resolveOutcome({ ...outcome, timedOut });
 	};
@@ -176,7 +199,7 @@ async function runChild(outputFd, timeoutMs, input = "", attempt = undefined) {
 	timeoutTimer = setTimeout(() => {
 		timedOut = true;
 		signalChild("SIGTERM");
-		killTimer = setTimeout(() => signalProcess(childPid, "SIGKILL"), 2_000);
+		if (child?.pid) escalate(child);
 	}, Math.max(1, timeoutMs));
 	try {
 		await writeRunner({ childPid, attempt });
@@ -281,6 +304,8 @@ async function main() {
 		throw new Error(`Unsupported worker-owned job metadata in ${jobDir}`);
 	}
 	if (!metadata.command || !Array.isArray(metadata.args)) throw new Error("Job has no command/args");
+	runnerIdentity = (await readIdentity(process.pid)) ?? { pid: process.pid };
+	watchCancellation();
 	await writeRunner();
 	if (stopping) {
 		await finish("cancelled", { summary: "Cancelled before the command started." });

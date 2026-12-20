@@ -7,6 +7,7 @@ import {
 	DELIVERY_CLAIM_TTL_MS,
 	STARTUP_GRACE_MS,
 	STORE_VERSION,
+	cancelJob,
 	claimDelivery,
 	createJob,
 	deliveryPath,
@@ -30,6 +31,7 @@ import {
 	writeResult,
 	type JobMetadata,
 	type JobResult,
+	type RunnerState,
 } from "../core.ts";
 
 const roots: string[] = [];
@@ -65,25 +67,76 @@ function metadata(store: string, overrides: Partial<JobMetadata> = {}): JobMetad
 }
 
 describe("process identity", () => {
-	test("captures Linux start ticks and rejects a missing process", async () => {
+	test("captures the platform start time of a live process", async () => {
 		const identity = await getProcessIdentity(process.pid);
 		expect(identity?.pid).toBe(process.pid);
-		expect(identity?.startTicks).toMatch(/^\d+$/);
+		if (process.platform === "linux") expect(identity?.startTicks).toMatch(/^\d+$/);
+		else expect(identity?.startTicks).toBeUndefined();
+		if (process.platform === "darwin") expect(identity?.startTime).toMatch(/\d{2}:\d{2}:\d{2} \d{4}$/);
 		expect(await isSameProcess(identity)).toBe(true);
 		expect(await isSameProcess({ pid: 2_147_483_647, startTicks: "1" })).toBe(false);
 	});
 });
 
 describe("job reconciliation", () => {
+	if (process.platform === "darwin" || process.platform === "linux") {
+		test("a reused PID ends a watch and cannot be cancelled as the original worker", async () => {
+			const store = await root();
+			const stale = process.platform === "linux"
+				? { pid: process.pid, startTicks: "0" }
+				: { pid: process.pid, startTime: "Thu Jan 1 00:00:00 1970" };
+			expect(await isSameProcess(stale)).toBe(false);
+			const watch = await createJob(metadata(store, { kind: "watch", watchedProcess: stale }), store);
+			expect((await snapshotJob(watch)).status).toBe("completed");
+
+			const data = metadata(store, { kind: "run" });
+			const dir = await createJob(data, store);
+			const state = { startedAt: data.createdAt, cancelViaFile: true };
+			await writeFile(join(dir, "runner.json"), JSON.stringify({ ...state, ...await getProcessIdentity(process.pid) }));
+			const job = (await listPendingJobs("session-a", store)).find((j) => j.dir === dir)!;
+			expect(job.status).toBe("running");
+			await writeFile(join(dir, "runner.json"), JSON.stringify({ ...state, ...stale }));
+			await expect(cancelJob(job)).rejects.toThrow("not alive");
+			expect(await pathExists(join(dir, "cancel-request.json"))).toBe(false);
+			expect((await listPendingJobs("session-a", store)).find((j) => j.dir === dir)?.status).toBe("lost");
+		});
+	}
+
+	test("leaves a live worker's terminal result for the worker to write", async () => {
+		const store = await root();
+		const data = metadata(store, { kind: "run" });
+		const dir = await createJob(data, store);
+		await writeFile(join(dir, "runner.json"), JSON.stringify({ pid: process.pid, startedAt: data.createdAt }));
+
+		const job = await snapshotJob(dir);
+		expect(job.status).toBe("running");
+		await expect(cancelJob(job)).rejects.toThrow("legacy runner");
+		expect(await writeResult(dir, {
+			version: STORE_VERSION,
+			jobId: data.id,
+			status: "completed",
+			completedAt: new Date().toISOString(),
+			exitCode: 0,
+		})).toBe(true);
+		expect((await snapshotJob(dir)).status).toBe("completed");
+	});
+
 	test("reports a watched process running and then terminal exactly once", async () => {
 		const store = await root();
-		const child = spawn("node", ["-e", "setTimeout(() => {}, 150)"], { stdio: "ignore" });
+		const child = spawn("node", ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+		const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
 		const watched = await getProcessIdentity(child.pid!);
 		const data = metadata(store, { kind: "watch", watchedProcess: watched, command: undefined, args: undefined });
 		const dir = await createJob(data, store);
-		expect((await snapshotJob(dir)).status).toBe("running");
-		await new Promise<void>((resolve) => child.once("close", () => resolve()));
-		const first = await snapshotJob(dir);
+		try {
+			const [job] = await listPendingJobs("session-a", store);
+			expect(job.status).toBe("running");
+			await expect(cancelJob(job)).rejects.toThrow("observation-only");
+		} finally {
+			child.stdin.end();
+			await closed;
+		}
+		const [first] = await listPendingJobs("session-a", store);
 		const second = await snapshotJob(dir);
 		expect(first.status).toBe("completed");
 		expect(second.result).toEqual(first.result);
@@ -344,6 +397,48 @@ describe("detached runner", () => {
 		expect(result?.status).toBe("timeout");
 		expect((result?.attempts ?? 0) >= 2).toBe(true);
 	});
+
+	for (const kind of ["run", "check"] as const) {
+		test(`cancels an active ${kind} via its job directory`, async () => {
+			const store = await root();
+			const data = metadata(store, {
+				kind,
+				args: ["-e", kind === "run" ? "setTimeout(() => {}, 10000)" : "process.exit(10)"],
+				intervalSeconds: 30,
+				timeoutSeconds: 10,
+			});
+			const dir = await createJob(data, store);
+			const runner = spawn("node", [join(import.meta.dir, "..", "runner.mjs"), "--job", dir], {
+				detached: true, stdio: "ignore",
+			});
+			const closed = new Promise<number | null>((resolve, reject) => {
+				runner.once("error", reject);
+				runner.once("close", resolve);
+			});
+			try {
+				// For a check, wait until the first pending attempt has exited.
+				for (let i = 0; i < 200; i++) {
+					const state = await readJson<RunnerState>(join(dir, "runner.json"));
+					if (state?.childPid && (kind === "run" || !(await isSameProcess({ pid: state.childPid })))) break;
+					await new Promise((resolve) => setTimeout(resolve, 10));
+				}
+				const job = await snapshotJob(dir);
+				expect(job.status).toBe("running");
+				expect(job.runner?.childPid).toBeDefined();
+				expect(job.runner).toMatchObject({ ...await getProcessIdentity(runner.pid!), cancelViaFile: true });
+				expect(await cancelJob(job)).toContain("Cancellation requested");
+				expect(await pathExists(join(dir, "cancel-request.json"))).toBe(true);
+				expect(await closed).toBe(0);
+				const result = (await snapshotJob(dir)).result;
+				expect(result?.status).toBe("cancelled");
+				if (kind === "check") expect(result?.attempts).toBe(1);
+				expect(await isSameProcess({ pid: job.runner!.childPid! })).toBe(false);
+			} finally {
+				if (runner.exitCode === null && runner.signalCode === null) runner.kill();
+				await closed;
+			}
+		}, 7000);
+	}
 
 	test("cancels the owned process group and records cancellation", async () => {
 		const store = await root();

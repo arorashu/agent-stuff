@@ -16,6 +16,7 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { isAlive, readIdentity } from "./process-identity.mjs";
 
 export const STORE_VERSION = 1;
 export const STARTUP_GRACE_MS = 15_000;
@@ -35,6 +36,7 @@ export type JobStatus = "starting" | "running" | TerminalStatus;
 export interface ProcessIdentity {
 	pid: number;
 	startTicks?: string;
+	startTime?: string;
 }
 
 export interface JobMetadata {
@@ -59,6 +61,7 @@ export interface JobMetadata {
 }
 
 export interface RunnerState extends ProcessIdentity {
+	cancelViaFile?: boolean;
 	startedAt: string;
 	childPid?: number;
 	attempt?: number;
@@ -244,31 +247,37 @@ export async function readJson<T>(path: string): Promise<T | undefined> {
 }
 
 export async function getProcessIdentity(pid: number): Promise<ProcessIdentity | undefined> {
-	if (!Number.isInteger(pid) || pid <= 0) return undefined;
-	try {
-		const raw = await readFile(`/proc/${pid}/stat`, "utf8");
-		const closeParen = raw.lastIndexOf(")");
-		if (closeParen < 0) return { pid };
-		const fieldsAfterComm = raw.slice(closeParen + 2).trim().split(/\s+/);
-		// fieldsAfterComm[0] is field 3 (state); field 22 (starttime) is index 19.
-		return { pid, startTicks: fieldsAfterComm[19] };
-	} catch (error: any) {
-		if (error?.code === "ENOENT" || error?.code === "ESRCH") return undefined;
-		try {
-			process.kill(pid, 0);
-			return { pid };
-		} catch (killError: any) {
-			if (killError?.code === "EPERM") return { pid };
-			return undefined;
-		}
-	}
+	return readIdentity(pid);
 }
 
-export async function isSameProcess(identity: ProcessIdentity | undefined): Promise<boolean> {
+// Only background scans may reuse a successful macOS start-time check. Every
+// scan still checks for exit, and explicit status and cancel always probe afresh.
+const verifiedStarts = new Map<number, { startTime: string; checkedAt: number }>();
+const START_RECHECK_MS = 30_000;
+
+export async function isSameProcess(identity: ProcessIdentity | undefined, pollTime?: number): Promise<boolean> {
 	if (!identity) return false;
+	if (!identity.startTicks && !identity.startTime) return isAlive(identity.pid);
+	if (pollTime !== undefined && identity.startTime) {
+		const verified = verifiedStarts.get(identity.pid);
+		if (verified?.startTime === identity.startTime && pollTime >= verified.checkedAt && pollTime - verified.checkedAt < START_RECHECK_MS) {
+			if (isAlive(identity.pid)) return true;
+			verifiedStarts.delete(identity.pid);
+			return false;
+		}
+	}
 	const current = await getProcessIdentity(identity.pid);
 	if (!current) return false;
 	if (identity.startTicks && current.startTicks) return identity.startTicks === current.startTicks;
+	if (identity.startTime && current.startTime) {
+		if (identity.startTime !== current.startTime) return false;
+		if (pollTime !== undefined) {
+			if (verifiedStarts.size >= 256) verifiedStarts.clear();
+			verifiedStarts.set(identity.pid, { startTime: current.startTime, checkedAt: pollTime });
+		}
+		return true;
+	}
+	// With only liveness available, leave the job pending and retry on the next scan.
 	return true;
 }
 
@@ -299,7 +308,25 @@ function lostResult(metadata: JobMetadata, summary: string, now: Date): JobResul
 	};
 }
 
-export async function snapshotJob(jobDir: string, now = new Date()): Promise<JobSnapshot> {
+export async function cancelJob(job: JobSnapshot): Promise<string> {
+	if (job.metadata.kind === "watch") {
+		throw new Error("async_monitor cancel only terminates worker-owned start/run/dispatch jobs; external watches are observation-only");
+	}
+	if (!["running", "starting"].includes(job.status)) return `Job ${job.metadata.id} is already ${job.status}.`;
+	const runner = await readJson<RunnerState>(join(job.dir, "runner.json"));
+	if (!runner || !(await isSameProcess(runner))) throw new Error(`Runner for ${job.metadata.id} is not alive`);
+	if (!runner.cancelViaFile) throw new Error("This legacy runner cannot be cancelled safely by PID.");
+	// Only the owner of this unique job directory can act on the request. A saved
+	// PID may be reused even between a successful identity check and kill().
+	await atomicWriteJson(join(job.dir, "cancel-request.json"), {
+		requestedAt: new Date().toISOString(),
+		requestedByPid: process.pid,
+	});
+	return `Cancellation requested for ${job.metadata.id}.`;
+}
+
+export async function snapshotJob(jobDir: string, now = new Date(), background = false): Promise<JobSnapshot> {
+	const pollTime = background ? now.getTime() : undefined;
 	const metadata = await readJson<JobMetadata>(join(jobDir, "metadata.json"));
 	if (!metadata) throw new Error(`Missing metadata: ${jobDir}`);
 	const acknowledged = Boolean(await readJson(join(jobDir, "acknowledged.json")));
@@ -309,7 +336,7 @@ export async function snapshotJob(jobDir: string, now = new Date()): Promise<Job
 	if (result) return { dir: jobDir, metadata, runner, result, status: result.status, acknowledged };
 
 	if (metadata.kind === "watch") {
-		if (await isSameProcess(metadata.watchedProcess)) {
+		if (await isSameProcess(metadata.watchedProcess, pollTime)) {
 			return { dir: jobDir, metadata, status: "running", acknowledged };
 		}
 		result = {
@@ -324,7 +351,7 @@ export async function snapshotJob(jobDir: string, now = new Date()): Promise<Job
 		return { dir: jobDir, metadata, result, status: result.status, acknowledged };
 	}
 
-	if (runner && (await isSameProcess(runner))) {
+	if (runner && (await isSameProcess(runner, pollTime))) {
 		return { dir: jobDir, metadata, runner, status: "running", acknowledged };
 	}
 
@@ -376,7 +403,7 @@ export async function listPendingJobs(
 	for (const name of names) {
 		if (!/^[a-z0-9]+-[a-f0-9]{8}$/.test(name)) continue;
 		try {
-			snapshots.push(await snapshotJob(jobDirFor(name, storeRoot), now));
+			snapshots.push(await snapshotJob(jobDirFor(name, storeRoot), now, true));
 		} catch {
 			await dequeuePending(sessionId, name, storeRoot);
 		}

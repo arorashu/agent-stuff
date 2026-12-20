@@ -23,6 +23,7 @@ import {
 	TOOL_MAX_LINES,
 	acknowledgeJob,
 	atomicWriteJson,
+	cancelJob,
 	claimDelivery,
 	createJob,
 	getProcessIdentity,
@@ -155,6 +156,8 @@ async function waitForRunner(jobDir: string, childPid: number | undefined): Prom
 		if (childPid && !(await isSameProcess({ pid: childPid }))) break;
 		await new Promise((resolveWait) => setTimeout(resolveWait, 25));
 	}
+	// Short commands can finish while we verify the runner.
+	if (await pathExists(join(jobDir, "result.json"))) return;
 	throw new Error(`Detached worker failed to become ready for ${basename(jobDir)}; inspect ${join(jobDir, "result.json")}`);
 }
 
@@ -363,26 +366,6 @@ async function formatJobDetails(job: JobSnapshot, notification = false): Promise
 		lines.push("", `Full output: ${job.metadata.outputPath}`);
 	}
 	return lines.join("\n");
-}
-
-async function cancelJob(job: JobSnapshot): Promise<string> {
-	if (job.metadata.kind === "watch") {
-		throw new Error("async_monitor cancel only terminates worker-owned start/run/dispatch jobs; external watches are observation-only");
-	}
-	if (!["running", "starting"].includes(job.status)) return `Job ${job.metadata.id} is already ${job.status}.`;
-	const runner = job.runner ?? (await readJson<RunnerState>(join(job.dir, "runner.json")));
-	if (!runner || !(await isSameProcess(runner))) throw new Error(`Runner for ${job.metadata.id} is not alive`);
-	await atomicWriteJson(join(job.dir, "cancel-request.json"), {
-		requestedAt: new Date().toISOString(),
-		requestedByPid: process.pid,
-	});
-	try {
-		if (process.platform === "win32") process.kill(runner.pid, "SIGTERM");
-		else process.kill(-runner.pid, "SIGTERM");
-	} catch (error: any) {
-		if (error?.code !== "ESRCH") throw error;
-	}
-	return `Cancellation requested for ${job.metadata.id}.`;
 }
 
 function updateStatus(ctx: ExtensionContext, jobs: JobSnapshot[]): void {
